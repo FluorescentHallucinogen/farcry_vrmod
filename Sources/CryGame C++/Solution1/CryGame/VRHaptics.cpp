@@ -1,10 +1,7 @@
 #include "StdAfx.h"
-#include "ICryPak.h"
 #include "VRHaptics.h"
 #include "VRInput.h"
 #include "VRManager.h"
-#include <HapticLibrary.h>
-#include <protubevr.h>
 
 
 
@@ -13,8 +10,6 @@ void VRHaptics::Init(CXGame* game, VRInput* vrInput)
 	m_pGame = game;
 	m_vrInput = vrInput;
 	CryLogAlways("Initialised haptics.");
-	InitialiseSync("farcryvr", "Far Cry VR");
-	InitRifle();
 	InitEffects();
 }
 
@@ -51,33 +46,6 @@ void VRHaptics::Update()
 	}
 }
 
-void VRHaptics::RegisterBHapticsEffect(const char* key, const char* file)
-{
-	if (IsFeedbackRegistered(key))
-	{
-		return;
-	}
-
-	ICryPak* pak = m_pGame->GetSystem()->GetIPak();
-	FILE* f = pak->FOpen(file, "rb");
-	if (!f)
-	{
-		CryLogAlways("BHaptics effect file not found: %s", file);
-		return;
-	}
-	pak->FSeek(f, 0, SEEK_END);
-	int size = pak->FTell(f);
-	pak->FSeek(f, 0, SEEK_SET);
-
-	char* buffer = new char[size+1];
-	pak->FRead(buffer, size, 1, f);
-	pak->FClose(f);
-	buffer[size] = 0;
-
-	RegisterFeedbackFromTactFile(key, buffer);
-	delete[] buffer;
-}
-
 void VRHaptics::TriggerEffect(int hand, const char* effectName, float amplitudeModifier)
 {
 	if (m_activeEffects[hand].size() >= 20)
@@ -93,21 +61,6 @@ void VRHaptics::TriggerEffect(int hand, const char* effectName, float amplitudeM
 	m_activeEffects[hand].push_back(ActiveHapticEffect{ &it->second, 0, amplitudeModifier });
 }
 
-void VRHaptics::TriggerBHapticsEffect(const char* key, float intensity, float offsetAngleX, float offsetY)
-{
-	SubmitRegisteredWithOption(key, key, intensity, 1.0f, offsetAngleX, offsetY);
-}
-
-bool VRHaptics::IsBHapticsEffectPlaying(const char* key) const
-{
-	return IsPlayingKey(key);
-}
-
-void VRHaptics::StopBHapticsEffect(const char* key)
-{
-	TurnOffKey(key);
-}
-
 void VRHaptics::StopEffects(int hand)
 {
 	m_activeEffects[hand].clear();
@@ -118,29 +71,6 @@ void VRHaptics::StopAllEffects()
 {
 	StopEffects(0);
 	StopEffects(1);
-	TurnOff();
-}
-
-void VRHaptics::ProtubeKick(float power, bool twoHanded)
-{
-	uint8 pw = clamp_tpl(power, 0.f, 1.f) * 255;
-	ForceTubeVRChannel channel = twoHanded ? rifle : rifleButt;
-	KickChannel(pw, channel);
-}
-
-void VRHaptics::ProtubeRumble(float power, float seconds, bool twoHanded)
-{
-	uint8 pw = clamp_tpl(power, 0.f, 1.f) * 255;
-	ForceTubeVRChannel channel = twoHanded ? rifle : rifleButt;
-	RumbleChannel(pw, seconds, channel);
-}
-
-void VRHaptics::ProtubeShot(float kickPower, float rumblePower, float rumbleSeconds, bool twoHanded)
-{
-	uint8 kpw = clamp_tpl(kickPower, 0.f, 1.f) * 255;
-	uint8 rpw = clamp_tpl(rumblePower, 0.f, 1.f) * 255;
-	ForceTubeVRChannel channel = twoHanded ? rifle : rifleButt;
-	ShotChannel(kpw, rpw, rumbleSeconds, channel);
 }
 
 void VRHaptics::CreateFlatEffect(const char* effectName, float duration, float amplitude, float easeInTime, float easeOutTime)

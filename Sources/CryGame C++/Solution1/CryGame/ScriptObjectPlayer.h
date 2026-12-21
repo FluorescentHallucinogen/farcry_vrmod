@@ -184,10 +184,6 @@ public:
 	// controller haptics
 	int TriggerWeaponHapticEffect(IFunctionHandler* pH);
 	int TriggerHapticEffect(IFunctionHandler* pH);
-	int TriggerBHapticsEffect(IFunctionHandler* pH);
-	int IsBHapticsEffectPlaying(IFunctionHandler* pH);
-	int StopBHapticsEffect(IFunctionHandler* pH);
-	int TriggerProtubeEffect(IFunctionHandler* pH);
 
 private:
 

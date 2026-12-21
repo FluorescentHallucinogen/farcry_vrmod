@@ -101,6 +101,7 @@ public:
 	bool Init();
 	void Shutdown();
 	bool IsInitialized() const { return m_session != XR_NULL_HANDLE; }
+	const char* GetInitError() const { return m_initError.c_str(); }
 
 	ID3D11Device* GetDevice11() const { return m_device11; }
 	ID3D11DeviceContext* GetContext11() const { return m_context11; }
@@ -165,6 +166,11 @@ public:
 
 private:
 	bool Check(XrResult result, const char* what) const;
+	bool Fail(const char* reason);
+	bool Fail(XrResult result, const char* what);
+	bool SyncRuntimeEnvironment();
+	bool CreateInstance();
+	bool CreateTrackingSpaces();
 	XrPath Path(const char* path) const;
 	bool HasExtension(const char* name) const;
 	bool CreateDevice11();
@@ -187,7 +193,14 @@ private:
 	bool m_quitRequested = false;
 	bool m_focusLost = false;
 	bool m_recenter = false;
+	bool m_comInitialized = false;
+	bool m_ownedRuntimeEnv = false;
 
+	std::string m_initError;
+	std::string m_runtimeName;
+	std::string m_runtimeManifest32;
+	std::string m_runtimeManifest64;
+	std::string m_effectiveRuntimeManifest;
 	std::vector<std::string> m_enabledExtensions;
 
 	ID3D11Device* m_device11 = nullptr;

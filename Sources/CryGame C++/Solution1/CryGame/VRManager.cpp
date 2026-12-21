@@ -187,7 +187,11 @@ bool VRManager::Init(CXGame *game)
 
 	if (!m_xr.Init())
 	{
-		CryError("Failed to initialize OpenXR. Is an OpenXR runtime (SteamVR, Meta, Pico, ...) set as the active runtime and the headset connected?");
+		const char* details = m_xr.GetInitError();
+		if (details && details[0])
+			CryError("Failed to initialize OpenXR:\n%s", details);
+		else
+			CryError("Failed to initialize OpenXR. Is an OpenXR runtime (SteamVR, Windows Mixed Reality, VDXR, Meta, Pico, ...) set as the active runtime and the headset connected?");
 		return false;
 	}
 	m_d3d->device11 = m_xr.GetDevice11();

@@ -1,6 +1,4 @@
 Game:CreateHapticsEffectFlat("rl_fire", 0.8, 0.5, 0.35, 0.35);
-Game:RegisterBHapticsEffect("rl_fire_r", "bhaptics/vest/ShootRPG_R.tact");
-Game:RegisterBHapticsEffect("rl_fire_l", "bhaptics/vest/ShootRPG_L.tact");
 
 RLSP = {
 	name			= "RL",
@@ -50,12 +48,6 @@ RLSP = {
 			},
 			DrySound = "Sounds/Weapons/AG36/DryFire.wav",
 			HapticFireEffect = "rl_fire",
-			BHapticsFireRight = "rl_fire_r",
-			BHapticsFireLeft = "rl_fire_l",
-			BHapticsIntensity = 0.4,
-			ProtubeKickPower = 1.0,
-			ProtubeRumblePower = 1.0,
-			ProtubeRumbleSeconds = 1.0,
 	
 	-- Light from flying rocket is enough so this light is not needed
 	--		LightFlash = {
@@ -135,12 +127,6 @@ RLMP = {
 			},
 			DrySound = "Sounds/Weapons/AG36/DryFire.wav",
 			HapticFireEffect = "rl_fire",
-			BHapticsFireRight = "rl_fire_r",
-			BHapticsFireLeft = "rl_fire_l",
-			BHapticsIntensity = 0.4,
-			ProtubeKickPower = 1.0,
-			ProtubeRumblePower = 1.0,
-			ProtubeRumbleSeconds = 1.0,
 	
 	-- Light from flying rocket is enough so this light is not needed
 	--		LightFlash = {

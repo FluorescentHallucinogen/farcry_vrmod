@@ -42,6 +42,14 @@ namespace
 	typedef HRESULT (WINAPI* PFN_Direct3DCreate9Ex)(UINT sdkVersion, IDirect3D9Ex** ppD3D);
 	PFN_Direct3DCreate9 g_systemCreate9 = nullptr;
 	PFN_Direct3DCreate9Ex g_systemCreate9Ex = nullptr;
+
+	bool g_dependenciesVerified = false;
+	bool g_crySystemHookInstalled = false;
+
+	typedef HMODULE (WINAPI* PFN_LoadLibraryA)(LPCSTR lpLibFileName);
+	typedef HMODULE (WINAPI* PFN_LoadLibraryExA)(LPCSTR lpLibFileName, HANDLE hFile, DWORD dwFlags);
+	PFN_LoadLibraryA g_origCrySystemLoadLibraryA = nullptr;
+	PFN_LoadLibraryExA g_origCrySystemLoadLibraryExA = nullptr;
 }
 
 void Log(const char* format, ...)
@@ -316,6 +324,467 @@ namespace
 			adapter, exParams.BackBufferWidth, exParams.BackBufferHeight, exParams.BackBufferFormat, behaviorFlags);
 		return hr;
 	}
+
+	// ---------------------------------------------------------------------------------------------
+	// CryGame.dll & bundled dependency verification
+	//
+	// All VR mod binaries (FarCryVR.exe, d3d9.dll, and CryGame.dll) are statically linked against
+	// the 32-bit C++ runtime (/MT), so no Visual C++ Redistributable installation is required.
+	// However, if Mods\CryVR\Bin32\CryGame.dll or one of its bundled dependencies (openxr_loader.dll,
+	// FFmpeg DLLs, or Universal CRT on unpatched Windows 7/8) is missing or fails to load,
+	// CrySystem.dll would otherwise silently fall back to vanilla flat Bin32\CryGame.dll without
+	// showing any error. We walk the PE import tables upfront and guard CrySystem.dll's LoadLibrary
+	// calls so any load failure is reported explicitly.
+	// ---------------------------------------------------------------------------------------------
+
+	const char* const kVcRedistUrl = "https://aka.ms/vs/17/release/vc_redist.x86.exe";
+
+	__declspec(noreturn) void FatalModLoadError(const char* title, const char* format, ...)
+	{
+		char message[1536] = {};
+		va_list args;
+		va_start(args, format);
+		vsnprintf(message, sizeof(message) - 1, format, args);
+		va_end(args);
+
+		Log("FATAL: %s", message);
+		MessageBoxA(nullptr, message, title, MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+		if (g_log)
+		{
+			fclose(g_log);
+			g_log = nullptr;
+		}
+		ExitProcess(1);
+	}
+
+	void FormatWin32Error(DWORD errorCode, char* buffer, size_t bufferSize)
+	{
+		if (bufferSize == 0)
+			return;
+		buffer[0] = '\0';
+		DWORD len = FormatMessageA(
+			FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+			nullptr,
+			errorCode,
+			MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
+			buffer,
+			(DWORD)bufferSize,
+			nullptr);
+		if (len == 0)
+		{
+			len = FormatMessageA(
+				FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+				nullptr,
+				errorCode,
+				0,
+				buffer,
+				(DWORD)bufferSize,
+				nullptr);
+		}
+		while (len > 0 && (buffer[len - 1] == '\r' || buffer[len - 1] == '\n' || buffer[len - 1] == ' '))
+			buffer[--len] = '\0';
+	}
+
+	bool ContainsSubstringI(const char* haystack, const char* needle)
+	{
+		if (!haystack || !needle || !*needle)
+			return false;
+		const size_t needleLen = strlen(needle);
+		for (const char* p = haystack; *p; ++p)
+		{
+			if (_strnicmp(p, needle, needleLen) == 0)
+				return true;
+		}
+		return false;
+	}
+
+	bool IsVcRuntimeDllName(const char* dllName)
+	{
+		if (!dllName)
+			return false;
+		return _strnicmp(dllName, "vcruntime140", 12) == 0
+			|| _strnicmp(dllName, "msvcp140", 8) == 0
+			|| _strnicmp(dllName, "concrt140", 9) == 0
+			|| _strnicmp(dllName, "vccorlib140", 11) == 0
+			|| _stricmp(dllName, "ucrtbase.dll") == 0
+			|| _strnicmp(dllName, "api-ms-win-crt-", 15) == 0;
+	}
+
+	bool GetLoadedModuleVersion(HMODULE module, char* outVersion, size_t outSize)
+	{
+		if (!module || !outVersion || outSize == 0)
+			return false;
+		outVersion[0] = '\0';
+
+		HRSRC res = FindResourceA(module, MAKEINTRESOURCEA(1), RT_VERSION);
+		if (!res)
+			return false;
+		DWORD resSize = SizeofResource(module, res);
+		if (resSize < sizeof(VS_FIXEDFILEINFO))
+			return false;
+		HGLOBAL loaded = LoadResource(module, res);
+		if (!loaded)
+			return false;
+		const BYTE* data = reinterpret_cast<const BYTE*>(LockResource(loaded));
+		if (!data)
+			return false;
+
+		const DWORD searchLimit = resSize < 160 ? resSize : 160;
+		for (DWORD offset = 0; offset + sizeof(VS_FIXEDFILEINFO) <= searchLimit; offset += 4)
+		{
+			const VS_FIXEDFILEINFO* info = reinterpret_cast<const VS_FIXEDFILEINFO*>(data + offset);
+			if (info->dwSignature == 0xFEEF04BD)
+			{
+				snprintf(outVersion, outSize, "%u.%u.%u.%u",
+					(unsigned)HIWORD(info->dwFileVersionMS),
+					(unsigned)LOWORD(info->dwFileVersionMS),
+					(unsigned)HIWORD(info->dwFileVersionLS),
+					(unsigned)LOWORD(info->dwFileVersionLS));
+				return true;
+			}
+		}
+		return false;
+	}
+
+	const void* RvaToFilePtr(const BYTE* base, DWORD fileSize, const IMAGE_NT_HEADERS32* nt, DWORD rva, DWORD minSize)
+	{
+		const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+		for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
+		{
+			if (rva < section->VirtualAddress)
+				continue;
+			const DWORD delta = rva - section->VirtualAddress;
+			if (delta >= section->SizeOfRawData || section->SizeOfRawData - delta < minSize)
+				continue;
+			if (section->PointerToRawData > fileSize || fileSize - section->PointerToRawData < delta + minSize)
+				continue;
+			return base + section->PointerToRawData + delta;
+		}
+		return nullptr;
+	}
+
+	const char* RvaToCString(const BYTE* base, DWORD fileSize, const IMAGE_NT_HEADERS32* nt, DWORD rva)
+	{
+		const char* str = reinterpret_cast<const char*>(RvaToFilePtr(base, fileSize, nt, rva, 1));
+		if (!str)
+			return nullptr;
+		const size_t maxRem = (size_t)(base + fileSize - reinterpret_cast<const BYTE*>(str));
+		for (size_t i = 0; i < maxRem; ++i)
+		{
+			if (str[i] == '\0')
+				return str;
+		}
+		return nullptr;
+	}
+
+	void ReportMissingVcRuntime(const char* dllName, DWORD errorCode)
+	{
+		char winErr[256] = {};
+		FormatWin32Error(errorCode, winErr, sizeof(winErr));
+		FatalModLoadError(
+			"Far Cry VR - Missing Microsoft Visual C++ Runtime",
+			"Failed to start Far Cry VR because the required 32-bit (x86) Microsoft Visual C++ 2015-2022 Redistributable is not installed.\n\n"
+			"Missing component: %s (Windows error %lu%s%s)\n\n"
+			"Note: Far Cry is a 32-bit application, so the 32-bit (x86) Visual C++ Redistributable (vc_redist.x86.exe) must be installed even on 64-bit Windows.\n\n"
+			"Download and install it from Microsoft:\n%s",
+			dllName,
+			errorCode,
+			winErr[0] ? ": " : "",
+			winErr,
+			kVcRedistUrl);
+	}
+
+	void ReportOutdatedVcRuntime(const char* dllName, HMODULE loadedModule, const char* missingSymbol, const char* requiredBy)
+	{
+		char version[64] = {};
+		const bool haveVer = GetLoadedModuleVersion(loadedModule, version, sizeof(version));
+		FatalModLoadError(
+			"Far Cry VR - Outdated Microsoft Visual C++ Runtime",
+			"Failed to start Far Cry VR because the installed 32-bit (x86) Microsoft Visual C++ Redistributable is outdated.\n\n"
+			"Module: %s%s%s%s\n"
+			"Missing entry point: %s (required by %s)\n\n"
+			"Please update to the latest 32-bit (x86) Microsoft Visual C++ 2015-2022 Redistributable (vc_redist.x86.exe):\n%s",
+			dllName,
+			haveVer ? " (installed version: " : "",
+			haveVer ? version : "",
+			haveVer ? ")" : "",
+			missingSymbol,
+			requiredBy,
+			kVcRedistUrl);
+	}
+
+	void VerifyPeImports(const char* dllPath, const char* ownerName, const char* bin32Dir, int depth)
+	{
+		HANDLE file = CreateFileA(dllPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file == INVALID_HANDLE_VALUE)
+			return;
+
+		DWORD fileSize = GetFileSize(file, nullptr);
+		HANDLE mapping = (fileSize >= sizeof(IMAGE_DOS_HEADER) && fileSize != INVALID_FILE_SIZE)
+			? CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr)
+			: nullptr;
+		const BYTE* base = mapping ? reinterpret_cast<const BYTE*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0)) : nullptr;
+
+		struct ScopedMapping
+		{
+			const BYTE* view;
+			HANDLE map;
+			HANDLE file;
+			~ScopedMapping()
+			{
+				if (view) UnmapViewOfFile(view);
+				if (map) CloseHandle(map);
+				if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+			}
+		} guard = { base, mapping, file };
+
+		if (!base)
+			return;
+
+		const IMAGE_DOS_HEADER* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+		if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || (DWORD)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS32) > fileSize)
+			return;
+
+		const IMAGE_NT_HEADERS32* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+		if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+			return;
+		if ((DWORD)dos->e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt->FileHeader.SizeOfOptionalHeader
+			+ (DWORD)nt->FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER) > fileSize)
+			return;
+
+		const IMAGE_DATA_DIRECTORY& importDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+		if (importDir.VirtualAddress == 0 || importDir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR))
+			return;
+
+		for (DWORD descRva = importDir.VirtualAddress; ; descRva += sizeof(IMAGE_IMPORT_DESCRIPTOR))
+		{
+			const IMAGE_IMPORT_DESCRIPTOR* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(
+				RvaToFilePtr(base, fileSize, nt, descRva, sizeof(IMAGE_IMPORT_DESCRIPTOR)));
+			if (!desc || (desc->Name == 0 && desc->FirstThunk == 0))
+				break;
+
+			const char* importedDll = RvaToCString(base, fileSize, nt, desc->Name);
+			if (!importedDll || !*importedDll)
+				continue;
+
+			char localCandidate[MAX_PATH] = {};
+			snprintf(localCandidate, sizeof(localCandidate), "%s\\%s", bin32Dir, importedDll);
+			const bool hasLocalFile = GetFileAttributesA(localCandidate) != INVALID_FILE_ATTRIBUTES;
+
+			// Check a bundled dependency's own imports before LoadLibraryA so that a missing
+			// system/CRT dependency under e.g. avcodec-60.dll is reported directly rather than as
+			// an opaque failure in the parent DLL.
+			if (depth == 0 && hasLocalFile && !GetModuleHandleA(importedDll) && _stricmp(importedDll, "d3d9.dll") != 0)
+				VerifyPeImports(localCandidate, importedDll, bin32Dir, depth + 1);
+
+			HMODULE dep = GetModuleHandleA(importedDll);
+			if (!dep)
+				dep = LoadLibraryA(hasLocalFile ? localCandidate : importedDll);
+			if (!dep)
+			{
+				const DWORD err = GetLastError();
+				if (IsVcRuntimeDllName(importedDll))
+					ReportMissingVcRuntime(importedDll, err);
+
+				char winErr[256] = {};
+				FormatWin32Error(err, winErr, sizeof(winErr));
+				FatalModLoadError(
+					"Far Cry VR - Failed to Load Mod Dependency",
+					"Failed to start Far Cry VR because '%s' (required by %s) could not be loaded.\n\n"
+					"Windows error %lu%s%s",
+					importedDll,
+					ownerName,
+					err,
+					winErr[0] ? ": " : "",
+					winErr);
+			}
+
+			const DWORD thunkStart = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
+			if (thunkStart == 0)
+				continue;
+
+			for (DWORD thunkRva = thunkStart; ; thunkRva += sizeof(IMAGE_THUNK_DATA32))
+			{
+				const IMAGE_THUNK_DATA32* thunk = reinterpret_cast<const IMAGE_THUNK_DATA32*>(
+					RvaToFilePtr(base, fileSize, nt, thunkRva, sizeof(IMAGE_THUNK_DATA32)));
+				if (!thunk || thunk->u1.AddressOfData == 0)
+					break;
+
+				FARPROC proc = nullptr;
+				char symbolLabel[256] = {};
+				if (IMAGE_SNAP_BY_ORDINAL32(thunk->u1.Ordinal))
+				{
+					const WORD ordinal = (WORD)IMAGE_ORDINAL32(thunk->u1.Ordinal);
+					proc = GetProcAddress(dep, MAKEINTRESOURCEA(ordinal));
+					snprintf(symbolLabel, sizeof(symbolLabel), "ordinal #%u", (unsigned)ordinal);
+				}
+				else
+				{
+					const char* funcName = RvaToCString(base, fileSize, nt, thunk->u1.AddressOfData + sizeof(WORD));
+					if (!funcName)
+						continue;
+					proc = GetProcAddress(dep, funcName);
+					snprintf(symbolLabel, sizeof(symbolLabel), "%s", funcName);
+				}
+
+				if (!proc)
+				{
+					if (IsVcRuntimeDllName(importedDll))
+						ReportOutdatedVcRuntime(importedDll, dep, symbolLabel, ownerName);
+
+					FatalModLoadError(
+						"Far Cry VR - Incompatible Mod Dependency",
+						"Failed to start Far Cry VR because '%s' is missing required entry point '%s' (imported by %s).",
+						importedDll,
+						symbolLabel,
+						ownerName);
+				}
+			}
+		}
+	}
+
+	bool IsCryVrGameDllPath(const char* path)
+	{
+		return ContainsSubstringI(path, "CryVR") && ContainsSubstringI(path, "CryGame");
+	}
+
+	void ReportCryGameLoadFailure(const char* path, DWORD errorCode)
+	{
+		char winErr[256] = {};
+		FormatWin32Error(errorCode, winErr, sizeof(winErr));
+		FatalModLoadError(
+			"Far Cry VR - Failed to Load VR Mod",
+			"Failed to load the Far Cry VR game module:\n%s\n\n"
+			"Windows error %lu%s%s\n\n"
+			"Please verify that all Far Cry VR Mod files in Bin32 and Mods\\CryVR\\Bin32 are intact.",
+			path ? path : "Mods\\CryVR\\Bin32\\CryGame.dll",
+			errorCode,
+			winErr[0] ? ": " : "",
+			winErr);
+	}
+
+	HMODULE WINAPI Hook_CrySystem_LoadLibraryA(LPCSTR lpLibFileName)
+	{
+		HMODULE mod = g_origCrySystemLoadLibraryA(lpLibFileName);
+		if (!mod && IsCryVrGameDllPath(lpLibFileName))
+			ReportCryGameLoadFailure(lpLibFileName, GetLastError());
+		return mod;
+	}
+
+	HMODULE WINAPI Hook_CrySystem_LoadLibraryExA(LPCSTR lpLibFileName, HANDLE hFile, DWORD dwFlags)
+	{
+		HMODULE mod = g_origCrySystemLoadLibraryExA(lpLibFileName, hFile, dwFlags);
+		const bool dataOnly = (dwFlags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE | DONT_RESOLVE_DLL_REFERENCES)) != 0;
+		if (!mod && !dataOnly && IsCryVrGameDllPath(lpLibFileName))
+			ReportCryGameLoadFailure(lpLibFileName, GetLastError());
+		return mod;
+	}
+
+	bool PatchModuleIAT(HMODULE module, const char* targetDll, const char* funcName, void* detour, void** original)
+	{
+		if (!module)
+			return false;
+		BYTE* base = reinterpret_cast<BYTE*>(module);
+		const IMAGE_DOS_HEADER* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+		if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+			return false;
+		const IMAGE_NT_HEADERS32* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+		if (nt->Signature != IMAGE_NT_SIGNATURE)
+			return false;
+
+		const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+		if (dir.VirtualAddress == 0 || dir.Size == 0)
+			return false;
+
+		for (const IMAGE_IMPORT_DESCRIPTOR* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+			desc->Name != 0;
+			++desc)
+		{
+			const char* dllName = reinterpret_cast<const char*>(base + desc->Name);
+			if (_stricmp(dllName, targetDll) != 0 || !desc->OriginalFirstThunk || !desc->FirstThunk)
+				continue;
+
+			const IMAGE_THUNK_DATA32* origThunk = reinterpret_cast<const IMAGE_THUNK_DATA32*>(base + desc->OriginalFirstThunk);
+			IMAGE_THUNK_DATA32* iatThunk = reinterpret_cast<IMAGE_THUNK_DATA32*>(base + desc->FirstThunk);
+			for (; origThunk->u1.AddressOfData != 0; ++origThunk, ++iatThunk)
+			{
+				if (IMAGE_SNAP_BY_ORDINAL32(origThunk->u1.Ordinal))
+					continue;
+				const IMAGE_IMPORT_BY_NAME* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + origThunk->u1.AddressOfData);
+				if (strcmp(reinterpret_cast<const char*>(ibn->Name), funcName) != 0)
+					continue;
+
+				DWORD oldProtect = 0;
+				if (!VirtualProtect(&iatThunk->u1.Function, sizeof(DWORD), PAGE_READWRITE, &oldProtect))
+					return false;
+				if (original && !*original)
+					*original = reinterpret_cast<void*>((uintptr_t)iatThunk->u1.Function);
+				iatThunk->u1.Function = (DWORD)(uintptr_t)detour;
+				VirtualProtect(&iatThunk->u1.Function, sizeof(DWORD), oldProtect, &oldProtect);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void InstallCrySystemLoadHookOnce()
+	{
+		if (g_crySystemHookInstalled)
+			return;
+		HMODULE crySystem = GetModuleHandleA("CrySystem.dll");
+		if (!crySystem)
+			return;
+		g_crySystemHookInstalled = true;
+		if (PatchModuleIAT(crySystem, "KERNEL32.dll", "LoadLibraryA", (void*)&Hook_CrySystem_LoadLibraryA, (void**)&g_origCrySystemLoadLibraryA))
+			Log("Installed CrySystem.dll LoadLibraryA guard");
+		if (PatchModuleIAT(crySystem, "KERNEL32.dll", "LoadLibraryExA", (void*)&Hook_CrySystem_LoadLibraryExA, (void**)&g_origCrySystemLoadLibraryExA))
+			Log("Installed CrySystem.dll LoadLibraryExA guard");
+	}
+
+	void VerifyModDependenciesOnce()
+	{
+		if (g_dependenciesVerified)
+			return;
+		g_dependenciesVerified = true;
+
+		// Locate <InstallDir>\Bin32 and <InstallDir>\Mods\CryVR\Bin32\CryGame.dll from FarCry.exe.
+		char exePath[MAX_PATH] = {};
+		const DWORD exeLen = GetModuleFileNameA(nullptr, exePath, MAX_PATH);
+		if (exeLen == 0 || exeLen >= MAX_PATH)
+			return;
+
+		char* lastSlash = strrchr(exePath, '\\');
+		if (!lastSlash)
+			lastSlash = strrchr(exePath, '/');
+		if (!lastSlash)
+			return;
+		*lastSlash = '\0';
+
+		char bin32Dir[MAX_PATH] = {};
+		snprintf(bin32Dir, sizeof(bin32Dir), "%s", exePath);
+
+		char installDir[MAX_PATH] = {};
+		snprintf(installDir, sizeof(installDir), "%s", exePath);
+		char* parentSlash = strrchr(installDir, '\\');
+		if (!parentSlash)
+			parentSlash = strrchr(installDir, '/');
+		if (parentSlash && (_stricmp(parentSlash + 1, "Bin32") == 0 || _stricmp(parentSlash + 1, "Bin64") == 0))
+			*parentSlash = '\0';
+
+		char cryGamePath[MAX_PATH] = {};
+		snprintf(cryGamePath, sizeof(cryGamePath), "%s\\Mods\\CryVR\\Bin32\\CryGame.dll", installDir);
+		if (GetFileAttributesA(cryGamePath) == INVALID_FILE_ATTRIBUTES)
+		{
+			FatalModLoadError(
+				"Far Cry VR - Mod Files Missing",
+				"Failed to start Far Cry VR because the VR mod module was not found:\n%s\n\n"
+				"Please reinstall Far Cry VR Mod or check if your antivirus quarantined CryGame.dll.",
+				cryGamePath);
+		}
+
+		VerifyPeImports(cryGamePath, "CryGame.dll", bin32Dir, 0);
+		Log("Verified C++ runtime and PE imports for %s", cryGamePath);
+	}
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -328,6 +797,9 @@ extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdkVersion)
 		return nullptr;
 	if (!g_active)
 		return g_systemCreate9(sdkVersion);
+
+	VerifyModDependenciesOnce();
+	InstallCrySystemLoadHookOnce();
 
 	IDirect3D9Ex* d3d = nullptr;
 	HRESULT hr = g_systemCreate9Ex ? g_systemCreate9Ex(sdkVersion, &d3d) : E_NOTIMPL;

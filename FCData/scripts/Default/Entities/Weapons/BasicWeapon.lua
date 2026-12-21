@@ -637,15 +637,6 @@ function BasicWeapon.Client:OnFire( Params )
 		if (CurFireParams.HapticFireEffect ~= nil) then
 			my_player.cnt:TriggerWeaponHapticEffect(CurFireParams.HapticFireEffect);
 		end
-		
-		if (CurFireParams.BHapticsFireRight ~= nil) then
-			my_player.cnt:TriggerBHapticsEffect(CurFireParams.BHapticsFireRight, CurFireParams.BHapticsFireLeft, CurFireParams.BHapticsIntensity);
-			my_player.cnt:TriggerBHapticsEffect("recoilarm_r", "recoilarm_l", 1 + CurFireParams.BHapticsIntensity);
-			my_player.cnt:TriggerBHapticsEffect("recoilvisor", "recoilvisor", 1 + CurFireParams.BHapticsIntensity);
-		end
-		if (CurFireParams.ProtubeKickPower ~= nil) then
-			my_player.cnt:TriggerProtubeEffect(CurFireParams.ProtubeKickPower, CurFireParams.ProtubeRumblePower, CurFireParams.ProtubeRumbleSeconds);
-		end
 	end
 	
 	self.bFiredShot = 1;

@@ -186,10 +186,6 @@ void CScriptObjectPlayer::InitializeTemplate(IScriptSystem *pSS)
 	REG_FUNC(CScriptObjectPlayer,SetSmoothInput);
 	REG_FUNC(CScriptObjectPlayer, TriggerWeaponHapticEffect);
 	REG_FUNC(CScriptObjectPlayer, TriggerHapticEffect);
-	REG_FUNC(CScriptObjectPlayer, TriggerBHapticsEffect);
-	REG_FUNC(CScriptObjectPlayer, IsBHapticsEffectPlaying);
-	REG_FUNC(CScriptObjectPlayer, StopBHapticsEffect);
-	REG_FUNC(CScriptObjectPlayer, TriggerProtubeEffect);
 
 	pSS->SetGlobalValue("BITMASK_PLAYER",BITMASK_PLAYER);
 	pSS->SetGlobalValue("BITMASK_WEAPON",BITMASK_WEAPON);	
@@ -2151,75 +2147,6 @@ int CScriptObjectPlayer::TriggerHapticEffect(IFunctionHandler* pH)
 		m_pPlayer->TriggerHapticEffectOnOffHand(effectName, amplitudeModifier);
 	}
 
-	return pH->EndFunction();
-}
-
-int CScriptObjectPlayer::TriggerBHapticsEffect(IFunctionHandler* pH)
-{
-	const char* keyRight = nullptr;
-	const char* keyLeft = nullptr;
-	float intensity = 1.0f;
-	CScriptObjectVector pos (m_pScriptSystem, true);
-	CScriptObjectVector dir (m_pScriptSystem, true);
-	bool isPositional = false;
-
-	if (pH->GetParamCount() >= 2)
-	{
-		pH->GetParam(1, keyRight);
-		pH->GetParam(2, keyLeft);
-	}
-	if (pH->GetParamCount() >= 3)
-		pH->GetParam(3, intensity);
-	if (pH->GetParamCount() >= 5)
-	{
-		pH->GetParam(4, pos);
-		pH->GetParam(5, dir);
-		isPositional = true;
-	}
-
-	if (keyRight != nullptr && keyLeft != nullptr)
-	{
-		if (isPositional)
-			m_pPlayer->TriggerBHapticsEffect(keyRight, keyLeft, intensity, pos.Get(), dir.Get());
-		else
-			m_pPlayer->TriggerBHapticsEffect(keyRight, keyLeft, intensity);
-	}
-
-	return pH->EndFunction();
-}
-
-int CScriptObjectPlayer::IsBHapticsEffectPlaying(IFunctionHandler* pH)
-{
-	CHECK_PARAMETERS(1);
-	const char* key = nullptr;
-	pH->GetParam(1, key);
-	int playing = false;
-	if (key != nullptr)
-		playing = gVR->GetHaptics()->IsBHapticsEffectPlaying(key);
-	return pH->EndFunction(playing);
-}
-
-int CScriptObjectPlayer::StopBHapticsEffect(IFunctionHandler* pH)
-{
-	CHECK_PARAMETERS(1);
-	const char* key = nullptr;
-	pH->GetParam(1, key);
-	if (key != nullptr)
-		gVR->GetHaptics()->StopBHapticsEffect(key);
-	return pH->EndFunction();
-}
-
-int CScriptObjectPlayer::TriggerProtubeEffect(IFunctionHandler* pH)
-{
-	CHECK_PARAMETERS(3);
-	float kickPower = 0;
-	float rumblePower = 0;
-	float rumbleSeconds = 0;
-	pH->GetParam(1, kickPower);
-	pH->GetParam(2, rumblePower);
-	pH->GetParam(3, rumbleSeconds);
-
-	m_pPlayer->TriggerProtubeEffect(kickPower, rumblePower, rumbleSeconds);
 	return pH->EndFunction();
 }
 

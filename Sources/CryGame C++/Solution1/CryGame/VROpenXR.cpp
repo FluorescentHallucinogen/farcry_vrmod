@@ -2,8 +2,14 @@
 #include "VROpenXR.h"
 
 #include <dxgi.h>
+#include <objbase.h>
+#include <openxr/openxr_reflection.h>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 // ---------------------------------------------------------------------------------------------
 // small pose math (OpenXR convention: x right, y up, -z forward, meters)
@@ -214,6 +220,137 @@ namespace
 		memset(&value, 0, sizeof(T));
 		value.type = type;
 	}
+
+	const char* ResultName(XrResult result)
+	{
+		switch (result)
+		{
+#define XR_RESULT_CASE(name, value) case name: return #name;
+			XR_LIST_ENUM_XrResult(XR_RESULT_CASE)
+#undef XR_RESULT_CASE
+		default: return "unknown XrResult";
+		}
+	}
+
+	bool FileExists(const std::string& path)
+	{
+		if (path.empty())
+			return false;
+		const DWORD attrs = GetFileAttributesA(path.c_str());
+		return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+	}
+
+	bool EndsWithI(const std::string& str, const char* suffix)
+	{
+		const size_t suffixLen = strlen(suffix);
+		if (str.size() < suffixLen)
+			return false;
+		return _stricmp(str.c_str() + (str.size() - suffixLen), suffix) == 0;
+	}
+
+	bool ContainsI(const std::string& str, const char* needle)
+	{
+		const size_t needleLen = strlen(needle);
+		if (needleLen == 0 || str.size() < needleLen)
+			return false;
+		for (size_t i = 0; i + needleLen <= str.size(); ++i)
+		{
+			if (_strnicmp(str.c_str() + i, needle, needleLen) == 0)
+				return true;
+		}
+		return false;
+	}
+
+	bool ReplaceSuffixI(const std::string& str, const char* oldSuffix, const char* newSuffix, std::string& out)
+	{
+		if (!EndsWithI(str, oldSuffix))
+			return false;
+		out = str.substr(0, str.size() - strlen(oldSuffix)) + newSuffix;
+		return true;
+	}
+
+	bool IsWmrManifestPath(const std::string& path)
+	{
+		return EndsWithI(path, "\\MixedRealityRuntime.json") || EndsWithI(path, "/MixedRealityRuntime.json");
+	}
+
+	std::string GetSysWow64WmrManifest()
+	{
+		char wow64Dir[MAX_PATH] = {};
+		const UINT len = GetSystemWow64DirectoryA(wow64Dir, MAX_PATH);
+		if (len > 0 && len < MAX_PATH)
+		{
+			std::string candidate = std::string(wow64Dir) + "\\MixedRealityRuntime.json";
+			if (FileExists(candidate))
+				return candidate;
+		}
+		return std::string();
+	}
+
+	std::string ReadActiveRuntimeRegistry(REGSAM extraSam)
+	{
+		char raw[1024] = {};
+		DWORD type = 0;
+		HKEY key = nullptr;
+		if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Khronos\\OpenXR\\1", 0, KEY_QUERY_VALUE | extraSam, &key) == ERROR_SUCCESS)
+		{
+			DWORD size = sizeof(raw) - 1;
+			if (RegQueryValueExA(key, "ActiveRuntime", nullptr, &type, reinterpret_cast<BYTE*>(raw), &size) != ERROR_SUCCESS
+				|| (type != REG_SZ && type != REG_EXPAND_SZ))
+			{
+				raw[0] = '\0';
+			}
+			RegCloseKey(key);
+		}
+		if (raw[0] == '\0')
+			return std::string();
+
+		if (type == REG_EXPAND_SZ)
+		{
+			char expanded[1024] = {};
+			const DWORD len = ExpandEnvironmentStringsA(raw, expanded, sizeof(expanded));
+			if (len > 0 && len < sizeof(expanded))
+				return expanded;
+		}
+		return raw;
+	}
+
+	std::string Derive32BitManifestFrom64Bit(const std::string& manifest64)
+	{
+		if (manifest64.empty())
+			return std::string();
+
+		if (IsWmrManifestPath(manifest64))
+		{
+			// System32\MixedRealityRuntime.json redirects via WOW64 to SysWOW64\MixedRealityRuntime.json,
+			// whereas a 64-bit WindowsApps path needs SysWOW64\MixedRealityRuntime.json explicitly.
+			if (!ContainsI(manifest64, "x64") && FileExists(manifest64))
+				return manifest64;
+			return GetSysWow64WmrManifest();
+		}
+
+		struct Mapping
+		{
+			const char* suffix64;
+			const char* suffix32;
+		};
+		const Mapping mappings[] =
+		{
+			{ "steamxr_win64.json",         "steamxr_win32.json" },
+			{ "virtualdesktop-openxr.json", "virtualdesktop-openxr-32.json" },
+			{ "oculus_openxr_64.json",      "oculus_openxr_32.json" },
+			{ "_win64.json",                "_win32.json" },
+			{ "_64.json",                   "_32.json" },
+			{ "-64.json",                   "-32.json" },
+		};
+		for (size_t i = 0; i < sizeof(mappings) / sizeof(mappings[0]); ++i)
+		{
+			std::string candidate;
+			if (ReplaceSuffixI(manifest64, mappings[i].suffix64, mappings[i].suffix32, candidate) && FileExists(candidate))
+				return candidate;
+		}
+		return std::string();
+	}
 }
 
 VROpenXR::VROpenXR()
@@ -231,12 +368,54 @@ bool VROpenXR::Check(XrResult result, const char* what) const
 	if (XR_SUCCEEDED(result))
 		return true;
 
-	char name[XR_MAX_RESULT_STRING_SIZE] = {};
-	if (m_instance != XR_NULL_HANDLE && XR_SUCCEEDED(xrResultToString(m_instance, result, name)))
-		CryLogAlways("OpenXR: %s failed: %s", what, name);
-	else
-		CryLogAlways("OpenXR: %s failed: %d", what, (int)result);
+	CryLogAlways("OpenXR: %s failed: %s (%d)", what, ResultName(result), (int)result);
 	return false;
+}
+
+bool VROpenXR::Fail(const char* reason)
+{
+	CryLogAlways("OpenXR: initialization failed: %s", reason);
+
+	std::string error = reason ? reason : "Unknown OpenXR error.";
+	if (!m_runtimeName.empty())
+		error += "\nRuntime: " + m_runtimeName;
+	error += "\nActive runtime (32-bit): " + (m_effectiveRuntimeManifest.empty() ? std::string("none") : m_effectiveRuntimeManifest);
+	if (!m_runtimeManifest64.empty() && _stricmp(m_runtimeManifest64.c_str(), m_effectiveRuntimeManifest.c_str()) != 0)
+		error += "\nActive runtime (64-bit): " + m_runtimeManifest64;
+
+	// CryError formats into a fixed MAX_WARNING_LENGTH stack buffer inside CrySystem.dll.
+	if (error.size() > 850)
+		error.resize(850);
+
+	Shutdown();
+	m_initError = error;
+	return false;
+}
+
+bool VROpenXR::Fail(XrResult result, const char* what)
+{
+	const char* hint = "";
+	switch (result)
+	{
+	case XR_ERROR_RUNTIME_UNAVAILABLE:
+		hint = " No usable 32-bit OpenXR runtime could be loaded. Check that an OpenXR runtime (SteamVR, Windows Mixed Reality, VDXR, Meta, ...) is installed and set as active.";
+		break;
+	case XR_ERROR_API_VERSION_UNSUPPORTED:
+		hint = " The active OpenXR runtime rejected the requested API version.";
+		break;
+	case XR_ERROR_FORM_FACTOR_UNAVAILABLE:
+	case XR_ERROR_SYSTEM_INVALID:
+		hint = " The OpenXR runtime does not detect a connected headset.";
+		break;
+	case XR_ERROR_EXTENSION_NOT_PRESENT:
+		hint = " The active OpenXR runtime does not support Direct3D 11 (XR_KHR_D3D11_enable).";
+		break;
+	default:
+		break;
+	}
+	char reason[512] = {};
+	snprintf(reason, sizeof(reason), "%s failed: %s (%d).%s", what, ResultName(result), (int)result, hint);
+	return Fail(reason);
 }
 
 XrPath VROpenXR::Path(const char* path) const
@@ -261,73 +440,271 @@ bool VROpenXR::HasExtension(const char* name) const
 // init / shutdown
 // ---------------------------------------------------------------------------------------------
 
+bool VROpenXR::SyncRuntimeEnvironment()
+{
+	char envPath[1024] = {};
+	const DWORD envLen = GetEnvironmentVariableA("XR_RUNTIME_JSON", envPath, sizeof(envPath));
+	if (!m_ownedRuntimeEnv && envLen > 0 && envLen < sizeof(envPath))
+	{
+		m_effectiveRuntimeManifest = envPath;
+		CryLogAlways("OpenXR: using user-provided XR_RUNTIME_JSON=%s", envPath);
+		return false;
+	}
+
+	if (m_ownedRuntimeEnv)
+	{
+		SetEnvironmentVariableA("XR_RUNTIME_JSON", nullptr);
+		m_ownedRuntimeEnv = false;
+	}
+
+	m_runtimeManifest32 = ReadActiveRuntimeRegistry(0);
+	m_runtimeManifest64 = ReadActiveRuntimeRegistry(KEY_WOW64_64KEY);
+	m_effectiveRuntimeManifest = m_runtimeManifest32;
+
+	CryLogAlways("OpenXR: registry ActiveRuntime (32-bit): %s", m_runtimeManifest32.empty() ? "none" : m_runtimeManifest32.c_str());
+	if (!m_runtimeManifest64.empty())
+		CryLogAlways("OpenXR: registry ActiveRuntime (64-bit): %s", m_runtimeManifest64.c_str());
+
+	// If the 32-bit WOW6432Node entry points to a 64-bit WindowsApps WMR manifest, redirect it to
+	// the 32-bit SysWOW64 WMR trampoline manifest.
+	if (IsWmrManifestPath(m_runtimeManifest32) && ContainsI(m_runtimeManifest32, "x64"))
+	{
+		const std::string wow64Wmr = GetSysWow64WmrManifest();
+		if (!wow64Wmr.empty())
+		{
+			SetEnvironmentVariableA("XR_RUNTIME_JSON", wow64Wmr.c_str());
+			m_ownedRuntimeEnv = true;
+			m_effectiveRuntimeManifest = wow64Wmr;
+			CryLogAlways("OpenXR: redirected 64-bit WMR manifest in 32-bit registry to %s", wow64Wmr.c_str());
+			return true;
+		}
+	}
+
+	// Some 64-bit runtime switchers (including Windows Mixed Reality Portal on certain Windows
+	// configurations) only update HKLM\SOFTWARE\Khronos\OpenXR\1 and leave WOW6432Node empty or
+	// pointing to a previously selected runtime. Align the 32-bit loader with the active 64-bit
+	// runtime when its 32-bit manifest exists on disk.
+	const std::string mapped32 = Derive32BitManifestFrom64Bit(m_runtimeManifest64);
+	if (!mapped32.empty())
+	{
+		const bool bothValidWmr = IsWmrManifestPath(mapped32)
+			&& IsWmrManifestPath(m_runtimeManifest32)
+			&& !ContainsI(m_runtimeManifest32, "x64")
+			&& FileExists(m_runtimeManifest32);
+
+		if (!bothValidWmr && (m_runtimeManifest32.empty() || !FileExists(m_runtimeManifest32) || _stricmp(m_runtimeManifest32.c_str(), mapped32.c_str()) != 0))
+		{
+			SetEnvironmentVariableA("XR_RUNTIME_JSON", mapped32.c_str());
+			m_ownedRuntimeEnv = true;
+			m_effectiveRuntimeManifest = mapped32;
+			CryLogAlways("OpenXR: 32-bit ActiveRuntime was out of sync with 64-bit ActiveRuntime; using XR_RUNTIME_JSON=%s", mapped32.c_str());
+			return true;
+		}
+	}
+
+	return false;
+}
+
+bool VROpenXR::CreateInstance()
+{
+	std::vector<std::string> optional;
+	unsigned extensionCount = 0;
+	XrResult enumRes = xrEnumerateInstanceExtensionProperties(nullptr, 0, &extensionCount, nullptr);
+	if (XR_SUCCEEDED(enumRes) && extensionCount > 0)
+	{
+		std::vector<XrExtensionProperties> available(extensionCount + 16);
+		for (size_t i = 0; i < available.size(); ++i)
+			Zero(available[i], XR_TYPE_EXTENSION_PROPERTIES);
+		enumRes = xrEnumerateInstanceExtensionProperties(nullptr, (uint32_t)available.size(), &extensionCount, &available[0]);
+		if (XR_SUCCEEDED(enumRes))
+		{
+			for (size_t i = 0; i < extensionCount && i < available.size(); ++i)
+			{
+				for (size_t j = 0; j < sizeof(kOptionalExtensions) / sizeof(kOptionalExtensions[0]); ++j)
+				{
+					if (strcmp(available[i].extensionName, kOptionalExtensions[j]) == 0)
+						optional.push_back(kOptionalExtensions[j]);
+				}
+			}
+		}
+	}
+	if (XR_FAILED(enumRes))
+		CryLogAlways("OpenXR: xrEnumerateInstanceExtensionProperties failed: %s (%d), proceeding with required extensions only", ResultName(enumRes), (int)enumRes);
+
+	// Request 1.0.0 first (like PainKiller VR): with OpenXR 1.1.61 headers XR_API_VERSION_1_0 expands
+	// to 1.0.61, and older OpenXR 1.0 runtimes such as Windows Mixed Reality can reject patch numbers
+	// newer than the SDK patch they were built against with XR_ERROR_API_VERSION_UNSUPPORTED.
+	const XrVersion apiVersions[] = { XR_MAKE_VERSION(1, 0, 0), XR_API_VERSION_1_0 };
+	XrResult lastResult = XR_ERROR_RUNTIME_FAILURE;
+
+	for (int attempt = 0; attempt < 2; ++attempt)
+	{
+		m_enabledExtensions.clear();
+		if (attempt == 0)
+			m_enabledExtensions = optional;
+		m_enabledExtensions.push_back(XR_KHR_D3D11_ENABLE_EXTENSION_NAME);
+
+		std::vector<const char*> extensionNames;
+		for (size_t i = 0; i < m_enabledExtensions.size(); ++i)
+			extensionNames.push_back(m_enabledExtensions[i].c_str());
+
+		for (size_t v = 0; v < sizeof(apiVersions) / sizeof(apiVersions[0]); ++v)
+		{
+			XrInstanceCreateInfo instanceInfo;
+			Zero(instanceInfo, XR_TYPE_INSTANCE_CREATE_INFO);
+			strcpy(instanceInfo.applicationInfo.applicationName, "Far Cry VR");
+			instanceInfo.applicationInfo.applicationVersion = 1;
+			strcpy(instanceInfo.applicationInfo.engineName, "CryEngine 1");
+			instanceInfo.applicationInfo.engineVersion = 1;
+			instanceInfo.applicationInfo.apiVersion = apiVersions[v];
+			instanceInfo.enabledExtensionCount = (uint32_t)extensionNames.size();
+			instanceInfo.enabledExtensionNames = &extensionNames[0];
+
+			lastResult = xrCreateInstance(&instanceInfo, &m_instance);
+			if (XR_SUCCEEDED(lastResult))
+				return true;
+			m_instance = XR_NULL_HANDLE;
+
+			if (lastResult != XR_ERROR_API_VERSION_UNSUPPORTED)
+				break;
+		}
+
+		if (attempt > 0 || optional.empty() || lastResult == XR_ERROR_RUNTIME_UNAVAILABLE)
+			break;
+		CryLogAlways("OpenXR: xrCreateInstance failed with optional extensions (%s), retrying with XR_KHR_D3D11_enable only", ResultName(lastResult));
+	}
+
+	return Fail(lastResult, "xrCreateInstance");
+}
+
+bool VROpenXR::CreateTrackingSpaces()
+{
+	unsigned spaceCount = 0;
+	std::vector<XrReferenceSpaceType> spaces;
+	if (XR_SUCCEEDED(xrEnumerateReferenceSpaces(m_session, 0, &spaceCount, nullptr)) && spaceCount > 0)
+	{
+		spaces.resize(spaceCount);
+		if (XR_FAILED(xrEnumerateReferenceSpaces(m_session, spaceCount, &spaceCount, &spaces[0])))
+			spaces.clear();
+	}
+	bool haveStage = false;
+	bool haveLocalFloor = false;
+	for (size_t i = 0; i < spaces.size(); ++i)
+	{
+		if (spaces[i] == XR_REFERENCE_SPACE_TYPE_STAGE)
+			haveStage = true;
+		if (spaces[i] == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT && HasExtension(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME))
+			haveLocalFloor = true;
+	}
+
+	// The mod measures the player's height as the head's height above the space's origin, so the
+	// origin has to be on the floor: try STAGE, then LOCAL_FLOOR, then LOCAL moved down by 1.65 m
+	// (important for Windows Mixed Reality seated/standing setups without a configured room boundary).
+	struct SpaceCandidate
+	{
+		XrReferenceSpaceType type;
+		float originY;
+		const char* label;
+	};
+	SpaceCandidate candidates[3];
+	int candidateCount = 0;
+	if (haveStage)
+	{
+		const SpaceCandidate c = { XR_REFERENCE_SPACE_TYPE_STAGE, 0.0f, "stage" };
+		candidates[candidateCount++] = c;
+	}
+	if (haveLocalFloor)
+	{
+		const SpaceCandidate c = { XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT, 0.0f, "local floor" };
+		candidates[candidateCount++] = c;
+	}
+	{
+		const SpaceCandidate c = { XR_REFERENCE_SPACE_TYPE_LOCAL, -1.65f, "local (floor assumed 1.65 m below head)" };
+		candidates[candidateCount++] = c;
+	}
+
+	XrReferenceSpaceCreateInfo spaceInfo;
+	XrResult result = XR_ERROR_REFERENCE_SPACE_UNSUPPORTED;
+	for (int i = 0; i < candidateCount; ++i)
+	{
+		Zero(spaceInfo, XR_TYPE_REFERENCE_SPACE_CREATE_INFO);
+		spaceInfo.referenceSpaceType = candidates[i].type;
+		spaceInfo.poseInReferenceSpace = xrmath::Identity();
+		spaceInfo.poseInReferenceSpace.position.y = candidates[i].originY;
+		result = xrCreateReferenceSpace(m_session, &spaceInfo, &m_stageSpace);
+		if (XR_SUCCEEDED(result))
+		{
+			CryLogAlways("OpenXR: tracking space: %s", candidates[i].label);
+			break;
+		}
+		m_stageSpace = XR_NULL_HANDLE;
+		CryLogAlways("OpenXR: could not create %s reference space: %s (%d)", candidates[i].label, ResultName(result), (int)result);
+	}
+	if (XR_FAILED(result))
+		return Fail(result, "xrCreateReferenceSpace");
+
+	Zero(spaceInfo, XR_TYPE_REFERENCE_SPACE_CREATE_INFO);
+	spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+	spaceInfo.poseInReferenceSpace = xrmath::Identity();
+	result = xrCreateReferenceSpace(m_session, &spaceInfo, &m_viewSpace);
+	if (XR_FAILED(result))
+	{
+		m_viewSpace = XR_NULL_HANDLE;
+		return Fail(result, "xrCreateReferenceSpace(VIEW)");
+	}
+	return true;
+}
+
 bool VROpenXR::Init()
 {
 	if (m_instance != XR_NULL_HANDLE)
 		return true;
 
-	// --- extensions ------------------------------------------------------------------------------
+	m_initError.clear();
+	m_runtimeName.clear();
 
-	unsigned extensionCount = 0;
-	std::vector<XrExtensionProperties> available;
-	if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(nullptr, 0, &extensionCount, nullptr)) && extensionCount > 0)
+	// Ensure COM is initialized on the main thread (matches PainKiller VR; Windows Mixed Reality's
+	// runtime relies on COM/WinRT APIs internally).
+	if (!m_comInitialized)
 	{
-		available.resize(extensionCount);
-		for (unsigned i = 0; i < extensionCount; ++i)
-			Zero(available[i], XR_TYPE_EXTENSION_PROPERTIES);
-		if (XR_FAILED(xrEnumerateInstanceExtensionProperties(nullptr, extensionCount, &extensionCount, &available[0])))
-			available.clear();
+		const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+		if (SUCCEEDED(hrCom))
+			m_comInitialized = true;
 	}
 
-	bool haveD3D11 = false;
-	for (size_t i = 0; i < available.size(); ++i)
-	{
-		if (strcmp(available[i].extensionName, XR_KHR_D3D11_ENABLE_EXTENSION_NAME) == 0)
-			haveD3D11 = true;
-		for (size_t j = 0; j < sizeof(kOptionalExtensions) / sizeof(kOptionalExtensions[0]); ++j)
-		{
-			if (strcmp(available[i].extensionName, kOptionalExtensions[j]) == 0)
-				m_enabledExtensions.push_back(kOptionalExtensions[j]);
-		}
-	}
-	if (!haveD3D11)
-	{
-		CryLogAlways("OpenXR: the runtime does not support XR_KHR_D3D11_enable (or no runtime is installed)");
-		Shutdown();
-		return false;
-	}
-	m_enabledExtensions.push_back(XR_KHR_D3D11_ENABLE_EXTENSION_NAME);
-
-	std::vector<const char*> extensionNames;
-	for (size_t i = 0; i < m_enabledExtensions.size(); ++i)
-		extensionNames.push_back(m_enabledExtensions[i].c_str());
+	const bool overrodeRuntimeEnv = SyncRuntimeEnvironment();
 
 	// --- instance --------------------------------------------------------------------------------
 
-	XrInstanceCreateInfo instanceInfo;
-	Zero(instanceInfo, XR_TYPE_INSTANCE_CREATE_INFO);
-	strcpy(instanceInfo.applicationInfo.applicationName, "Far Cry VR");
-	instanceInfo.applicationInfo.applicationVersion = 1;
-	strcpy(instanceInfo.applicationInfo.engineName, "CryEngine 1");
-	instanceInfo.applicationInfo.engineVersion = 1;
-	// ask for OpenXR 1.0: some runtimes still reject a 1.1 instance
-	instanceInfo.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-	instanceInfo.enabledExtensionCount = (uint32_t)extensionNames.size();
-	instanceInfo.enabledExtensionNames = &extensionNames[0];
-
-	if (!Check(xrCreateInstance(&instanceInfo, &m_instance), "xrCreateInstance"))
+	if (!CreateInstance())
 	{
-		m_instance = XR_NULL_HANDLE;
-		Shutdown();
-		return false;
+		// If our 64-bit -> 32-bit manifest override failed to load, fall back once to the untouched
+		// 32-bit registry entry if one exists (note Fail() already ran Shutdown() and cleared the override).
+		if (overrodeRuntimeEnv && !m_runtimeManifest32.empty() && FileExists(m_runtimeManifest32))
+		{
+			CryLogAlways("OpenXR: retrying instance creation with original 32-bit ActiveRuntime (%s)", m_runtimeManifest32.c_str());
+			if (!m_comInitialized && SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))
+				m_comInitialized = true;
+			m_effectiveRuntimeManifest = m_runtimeManifest32;
+			m_initError.clear();
+			if (!CreateInstance())
+				return false;
+		}
+		else
+		{
+			return false;
+		}
 	}
 
 	XrInstanceProperties instanceProps;
 	Zero(instanceProps, XR_TYPE_INSTANCE_PROPERTIES);
 	if (XR_SUCCEEDED(xrGetInstanceProperties(m_instance, &instanceProps)))
 	{
-		CryLogAlways("OpenXR: runtime %s %u.%u.%u", instanceProps.runtimeName,
+		char runtimeLabel[XR_MAX_RUNTIME_NAME_SIZE + 64] = {};
+		snprintf(runtimeLabel, sizeof(runtimeLabel), "%s %u.%u.%u", instanceProps.runtimeName,
 			XR_VERSION_MAJOR(instanceProps.runtimeVersion), XR_VERSION_MINOR(instanceProps.runtimeVersion), XR_VERSION_PATCH(instanceProps.runtimeVersion));
+		m_runtimeName = runtimeLabel;
+		CryLogAlways("OpenXR: runtime %s", runtimeLabel);
 	}
 
 	// --- system ----------------------------------------------------------------------------------
@@ -335,11 +712,9 @@ bool VROpenXR::Init()
 	XrSystemGetInfo systemInfo;
 	Zero(systemInfo, XR_TYPE_SYSTEM_GET_INFO);
 	systemInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
-	if (!Check(xrGetSystem(m_instance, &systemInfo, &m_systemId), "xrGetSystem (is the headset connected?)"))
-	{
-		Shutdown();
-		return false;
-	}
+	XrResult result = xrGetSystem(m_instance, &systemInfo, &m_systemId);
+	if (XR_FAILED(result))
+		return Fail(result, "xrGetSystem");
 
 	XrSystemProperties systemProps;
 	Zero(systemProps, XR_TYPE_SYSTEM_PROPERTIES);
@@ -349,13 +724,12 @@ bool VROpenXR::Init()
 	unsigned viewCount = 0;
 	for (int i = 0; i < 2; ++i)
 		Zero(m_configViews[i], XR_TYPE_VIEW_CONFIGURATION_VIEW);
-	if (!Check(xrEnumerateViewConfigurationViews(m_instance, m_systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &viewCount, m_configViews), "xrEnumerateViewConfigurationViews")
-		|| viewCount != 2)
-	{
-		CryLogAlways("OpenXR: the system does not offer a stereo view configuration");
-		Shutdown();
-		return false;
-	}
+	result = xrEnumerateViewConfigurationViews(m_instance, m_systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &viewCount, m_configViews);
+	if (XR_FAILED(result))
+		return Fail(result, "xrEnumerateViewConfigurationViews");
+	if (viewCount != 2)
+		return Fail("The OpenXR system does not offer a stereo view configuration.");
+
 	CryLogAlways("OpenXR: recommended eye size %u x %u (max %u x %u)",
 		m_configViews[0].recommendedImageRectWidth, m_configViews[0].recommendedImageRectHeight,
 		m_configViews[0].maxImageRectWidth, m_configViews[0].maxImageRectHeight);
@@ -363,10 +737,7 @@ bool VROpenXR::Init()
 	// --- D3D11 device on the adapter the runtime renders on --------------------------------------
 
 	if (!CreateDevice11())
-	{
-		Shutdown();
 		return false;
-	}
 
 	// --- session ---------------------------------------------------------------------------------
 
@@ -378,11 +749,11 @@ bool VROpenXR::Init()
 	Zero(sessionInfo, XR_TYPE_SESSION_CREATE_INFO);
 	sessionInfo.next = &binding;
 	sessionInfo.systemId = m_systemId;
-	if (!Check(xrCreateSession(m_instance, &sessionInfo, &m_session), "xrCreateSession"))
+	result = xrCreateSession(m_instance, &sessionInfo, &m_session);
+	if (XR_FAILED(result))
 	{
 		m_session = XR_NULL_HANDLE;
-		Shutdown();
-		return false;
+		return Fail(result, "xrCreateSession");
 	}
 
 	// --- swapchain format: the D3D9Ex surfaces are A8R8G8B8 = DXGI B8G8R8A8, and CopyResource needs
@@ -410,69 +781,14 @@ bool VROpenXR::Init()
 		}
 	}
 	if (m_swapchainFormat == DXGI_FORMAT_UNKNOWN)
-	{
-		CryLogAlways("OpenXR: the runtime offers no BGRA swapchain format, the D3D9 frames cannot be handed over");
-		Shutdown();
-		return false;
-	}
+		return Fail("The active OpenXR runtime offers no BGRA swapchain format compatible with Direct3D 9 interop.");
 	if (m_swapchainFormat == DXGI_FORMAT_B8G8R8A8_UNORM)
 		CryLogAlways("OpenXR: WARNING: no sRGB swapchain format offered, the picture may look washed out");
 
 	// --- reference spaces ------------------------------------------------------------------------
 
-	unsigned spaceCount = 0;
-	std::vector<XrReferenceSpaceType> spaces;
-	if (XR_SUCCEEDED(xrEnumerateReferenceSpaces(m_session, 0, &spaceCount, nullptr)) && spaceCount > 0)
-	{
-		spaces.resize(spaceCount);
-		if (XR_FAILED(xrEnumerateReferenceSpaces(m_session, spaceCount, &spaceCount, &spaces[0])))
-			spaces.clear();
-	}
-	bool haveStage = false;
-	bool haveLocalFloor = false;
-	for (size_t i = 0; i < spaces.size(); ++i)
-	{
-		if (spaces[i] == XR_REFERENCE_SPACE_TYPE_STAGE)
-			haveStage = true;
-		if (spaces[i] == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT && HasExtension(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME))
-			haveLocalFloor = true;
-	}
-
-	// the mod measures the player's height as the head's height above the space's origin, so the origin
-	// has to be on the floor: STAGE, else LOCAL_FLOOR, else LOCAL (origin at eye level) moved down by a
-	// typical eye height
-	XrReferenceSpaceCreateInfo spaceInfo;
-	Zero(spaceInfo, XR_TYPE_REFERENCE_SPACE_CREATE_INFO);
-	spaceInfo.poseInReferenceSpace = xrmath::Identity();
-	const char* spaceName = "stage";
-	if (haveStage)
-		spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
-	else if (haveLocalFloor)
-	{
-		spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT;
-		spaceName = "local floor (no stage space offered)";
-	}
-	else
-	{
-		spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
-		spaceInfo.poseInReferenceSpace.position.y = -1.65f;
-		spaceName = "local (no stage space offered, the floor is assumed 1.65 m below the head)";
-	}
-	if (!Check(xrCreateReferenceSpace(m_session, &spaceInfo, &m_stageSpace), "xrCreateReferenceSpace(stage)"))
-	{
-		m_stageSpace = XR_NULL_HANDLE;
-		Shutdown();
+	if (!CreateTrackingSpaces())
 		return false;
-	}
-	CryLogAlways("OpenXR: tracking space: %s", spaceName);
-
-	spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
-	if (!Check(xrCreateReferenceSpace(m_session, &spaceInfo, &m_viewSpace), "xrCreateReferenceSpace(view)"))
-	{
-		m_viewSpace = XR_NULL_HANDLE;
-		Shutdown();
-		return false;
-	}
 
 	// --- controllers (not fatal: the game stays playable with keyboard and mouse) ----------------
 
@@ -500,13 +816,15 @@ bool VROpenXR::Init()
 bool VROpenXR::CreateDevice11()
 {
 	PFN_xrGetD3D11GraphicsRequirementsKHR getRequirements = nullptr;
-	if (!Check(xrGetInstanceProcAddr(m_instance, "xrGetD3D11GraphicsRequirementsKHR", (PFN_xrVoidFunction*)&getRequirements), "xrGetInstanceProcAddr(xrGetD3D11GraphicsRequirementsKHR)"))
-		return false;
+	XrResult result = xrGetInstanceProcAddr(m_instance, "xrGetD3D11GraphicsRequirementsKHR", (PFN_xrVoidFunction*)&getRequirements);
+	if (XR_FAILED(result) || !getRequirements)
+		return Fail(result, "xrGetInstanceProcAddr(xrGetD3D11GraphicsRequirementsKHR)");
 
 	XrGraphicsRequirementsD3D11KHR requirements;
 	Zero(requirements, XR_TYPE_GRAPHICS_REQUIREMENTS_D3D11_KHR);
-	if (!Check(getRequirements(m_instance, m_systemId, &requirements), "xrGetD3D11GraphicsRequirementsKHR"))
-		return false;
+	result = getRequirements(m_instance, m_systemId, &requirements);
+	if (XR_FAILED(result))
+		return Fail(result, "xrGetD3D11GraphicsRequirementsKHR");
 	m_adapterLuid = requirements.adapterLuid;
 
 	IDXGIFactory1* factory = nullptr;
@@ -514,7 +832,7 @@ bool VROpenXR::CreateDevice11()
 	if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory)) && factory)
 	{
 		IDXGIAdapter1* candidate = nullptr;
-		for (UINT i = 0; factory->EnumAdapters1(i, &candidate) != DXGI_ERROR_NOT_FOUND; ++i)
+		for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &candidate)) && candidate; ++i)
 		{
 			DXGI_ADAPTER_DESC1 desc;
 			if (SUCCEEDED(candidate->GetDesc1(&desc))
@@ -548,10 +866,11 @@ bool VROpenXR::CreateDevice11()
 
 	if (FAILED(hr) || !m_device11)
 	{
-		CryLogAlways("OpenXR: D3D11CreateDevice failed: 0x%08x", hr);
 		m_device11 = nullptr;
 		m_context11 = nullptr;
-		return false;
+		char reason[128] = {};
+		snprintf(reason, sizeof(reason), "D3D11CreateDevice failed: 0x%08x.", (unsigned)hr);
+		return Fail(reason);
 	}
 	if (level < requirements.minFeatureLevel)
 		CryLogAlways("OpenXR: WARNING: feature level 0x%x is below what the runtime requires (0x%x)", level, requirements.minFeatureLevel);
@@ -1410,5 +1729,15 @@ void VROpenXR::Shutdown()
 	{
 		m_device11->Release();
 		m_device11 = nullptr;
+	}
+	if (m_ownedRuntimeEnv)
+	{
+		SetEnvironmentVariableA("XR_RUNTIME_JSON", nullptr);
+		m_ownedRuntimeEnv = false;
+	}
+	if (m_comInitialized)
+	{
+		CoUninitialize();
+		m_comInitialized = false;
 	}
 }

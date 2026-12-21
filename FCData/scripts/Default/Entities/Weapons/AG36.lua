@@ -66,12 +66,6 @@ AG36SP = {
 
 		DrySound = "Sounds/Weapons/AG36/DryFire.wav",
 		HapticFireEffect = "oicw_fire",
-		BHapticsFireRight = "m4_fire_r",
-		BHapticsFireLeft = "m4_fire_l",
-		BHapticsIntensity = 0.1,
-		ProtubeKickPower = 0.7,
-		ProtubeRumblePower = 0,
-		ProtubeRumbleSeconds = 0,
 
 		ScopeTexId = GetScopeTex(),
 
@@ -196,12 +190,6 @@ AG36SP = {
 		},
 		DrySound = "Sounds/Weapons/AG36/DryFire.wav",
 		HapticFireEffect = "oicw_grenade",
-		BHapticsFireRight = "rl_fire_r",
-		BHapticsFireLeft = "rl_fire_l",
-		BHapticsIntensity = 0.3,
-		ProtubeKickPower = 1.0,
-		ProtubeRumblePower = 0.8,
-		ProtubeRumbleSeconds = 1.0,
 
 		SoundMinMaxVol = { 255, 4, 2600 },
 
@@ -290,12 +278,6 @@ AG36MP = {
 		TrailOffStereo="Sounds/Weapons/ag36/FINAL_AG36_STEREO_TAIL.wav",
 		DrySound = "Sounds/Weapons/AG36/DryFire.wav",
 		HapticFireEffect = "oicw_fire",
-		BHapticsFireRight = "m4_fire_r",
-		BHapticsFireLeft = "m4_fire_l",
-		BHapticsIntensity = 0.1,
-		ProtubeKickPower = 0.7,
-		ProtubeRumblePower = 0,
-		ProtubeRumbleSeconds = 0,
 
 		ScopeTexId = GetScopeTex(),
 
@@ -425,12 +407,6 @@ AG36MP = {
 		},
 		DrySound = "Sounds/Weapons/AG36/DryFire.wav",
 		HapticFireEffect = "oicw_grenade",
-		BHapticsFireRight = "rl_fire_r",
-		BHapticsFireLeft = "rl_fire_l",
-		BHapticsIntensity = 0.3,
-		ProtubeKickPower = 1.0,
-		ProtubeRumblePower = 0.8,
-		ProtubeRumbleSeconds = 1.0,
 
 		SoundMinMaxVol = { 255, 4, 2600 },
 

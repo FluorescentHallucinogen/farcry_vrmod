@@ -13,7 +13,7 @@ Features:
 - two-handed gun handling
 - immersive binocular and weapon scope handling
 - manual ladder climbing
-- controller vibrations and bHaptics vest support
+- controller vibrations
 
 ## Installation
 

@@ -58,8 +58,7 @@ local params={
 	sound="sounds/items/generic_pickup.wav",
 	modelchoosable=nil,
 	soundchoosable=nil,
-	floating_icon="Objects/Pickups/health/health_icon.cga",
-	bhaptics_effect="heal"
+	floating_icon="Objects/Pickups/health/health_icon.cga"
 }
 
 Health=CreateCustomPickup(params);

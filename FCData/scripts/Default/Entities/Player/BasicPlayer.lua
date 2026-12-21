@@ -308,10 +308,6 @@ BasicPlayer =	 {
 		"Scripts/Expressions/SearchRandomExpressions.lua",		-- search
 		"Scripts/Expressions/CombatRandomExpressions.lua",		-- combat	
 	},
-	
-	heartbeatPlayed = nil,
-	nextSwimHapticEvent = nil,
-	swimHapticEventInterval = 2.0,
 };
 
 
@@ -530,9 +526,6 @@ function BasicPlayer:OnReset()
 	self.hasJumped = 0;
 	self.lastStanceSound = 0;
 	--self.lastProne = 0;
-	
-	self.nextSwimHapticEvent = nil;
-	self.swimHapticEventInterval = 1.5;
 end
 
 -----------------------------------------------------------------------------------------------------------
@@ -575,32 +568,7 @@ end
 function BasicPlayer:Client_OnInit()
 
 --	System:Log("function BasicPlayer:Client_OnInit()");
-	Game:RegisterBHapticsEffect("hit_by_bullet", "bhaptics/vest/HitByBullet.tact");
-	Game:RegisterBHapticsEffect("hit_by_melee", "bhaptics/vest/HitByMelee.tact");
-	Game:RegisterBHapticsEffect("hit_by_explosion", "bhaptics/vest/HitByExplosion.tact");
-	Game:RegisterBHapticsEffect("hit_by_explosion_visor", "bhaptics/visor/ExplosionFace.tact");
-	Game:RegisterBHapticsEffect("hit_by_sniper", "bhaptics/vest/HitBySniper.tact");
-	Game:RegisterBHapticsEffect("hit_by_shotgun", "bhaptics/vest/HitByBuckshot.tact");
-	Game:RegisterBHapticsEffect("damage_fall", "bhaptics/vest/Landing.tact");
-	Game:RegisterBHapticsEffect("damage_fire", "bhaptics/vest/Burning.tact");
-	Game:RegisterBHapticsEffect("damage_drowning", "bhaptics/vest/Drowning.tact");
-	Game:RegisterBHapticsEffect("jump", "bhaptics/vest/Jumping.tact");
-	Game:RegisterBHapticsEffect("heal", "bhaptics/vest/ConsumeHealth.tact");
-	Game:RegisterBHapticsEffect("pickup", "bhaptics/vest/ConsumeOther.tact");
-	Game:RegisterBHapticsEffect("heal_arms", "bhaptics/arms/heal_arms.tact");
-	Game:RegisterBHapticsEffect("pickup_arms", "bhaptics/arms/pickup_arms.tact");
-	Game:RegisterBHapticsEffect("heartbeat", "bhaptics/vest/Heartbeat.tact");
-	Game:RegisterBHapticsEffect("swimming", "bhaptics/vest/Swimming.tact");
-	Game:RegisterBHapticsEffect("swimming_arms", "bhaptics/arms/Swimming_Arms.tact");
-	Game:RegisterBHapticsEffect("swimming_visor", "bhaptics/visor/swimming_visor.tact");
-	Game:RegisterBHapticsEffect("vehicle_rumble", "bhaptics/vest/VehicleRumble.tact");
 	Game:CreateHapticsEffectFlat("vehicle_engine", 1.0, 0.5, 0.3, 0.2);
-	Game:RegisterBHapticsEffect("vehicle_rumble_arms_left", "bhaptics/arms/Rumble_Left_Arms.tact");
-	Game:RegisterBHapticsEffect("vehicle_rumble_arms_right", "bhaptics/arms/Rumble_Right_Arms.tact");
-	Game:RegisterBHapticsEffect("vehicle_rumble_visor", "bhaptics/visor/Rumble_Head.tact");
-	Game:RegisterBHapticsEffect("recoilarm_l", "bhaptics/arms/RecoilArm_L.tact");
-	Game:RegisterBHapticsEffect("recoilarm_r", "bhaptics/arms/RecoilArm_R.tact");
-	Game:RegisterBHapticsEffect("recoilvisor", "bhaptics/visor/firevisor.tact");
 
 	self:RegisterStates();
 
@@ -1452,31 +1420,25 @@ function BasicPlayer:Client_OnDamage( hit )
 			if(hit.falling) then
 				Hud.dmgindicator = bor( Hud.dmgindicator, 16 );
 				self.cnt:TriggerHapticEffect("damage_fall", amplitude);
-				self.cnt:TriggerBHapticsEffect("damage_fall", "damage_fall", 1.2 + amplitude);
 			end
 			
 			if(hit.explosion) then				
 				Hud:OnMiscDamage(hit.damage/5);			
 				Hud:SetScreenDamageColor(0.25, 0.0, 0);		
 				self.cnt:TriggerHapticEffect("damage_explosion", amplitude);
-				self.cnt:TriggerBHapticsEffect("hit_by_explosion", "hit_by_explosion", amplitude, hit.pos, hit.dir);
-				self.cnt:TriggerBHapticsEffect("hit_by_explosion_visor", "hit_by_explosion_visor", amplitude + 0.5);
 			elseif	(hit.drowning) then						
 				Hud:OnMiscDamage(hit.damage);							
 				Hud:SetScreenDamageColor(0.6, 0.7, 0.9);			
 				self.cnt:TriggerHapticEffect("damage_drowning", amplitude);
-				self.cnt:TriggerBHapticsEffect("damage_drowning", "damage_drowning", 0.1);
 			elseif	(hit.fire) then						
 				Hud:OnMiscDamage(hit.damage*10);			
 				Hud:SetScreenDamageColor(0.9, 0.8, 0.8);
 				self.cnt:TriggerHapticEffect("damage_fire", amplitude);
-				self.cnt:TriggerBHapticsEffect("damage_fire", "damage_fire", 0.6);
 			elseif (Hud.meleeDamageType=="MeleeDamageNormal") then			
 				Hud.meleeDamageType=nil;
 				Hud:OnMiscDamage(hit.damage);					
 				Hud:SetScreenDamageColor(0.9, 0.8, 0.8);
 				self.cnt:TriggerHapticEffect("damage_melee", amplitude);
-				self.cnt:TriggerBHapticsEffect("hit_by_melee", "hit_by_melee", amplitude, hit.pos, hit.dir);
 			elseif (Hud.meleeDamageType=="MeleeDamageGas") then			
 				Hud.meleeDamageType=nil;				
 				Hud:OnMiscDamage(hit.damage);					
@@ -1486,16 +1448,6 @@ function BasicPlayer:Client_OnDamage( hit )
 				Hud:OnMiscDamage(hit.damage/15.0);
 				Hud:SetScreenDamageColor(0.9, 0.8, 0.8);
 				self.cnt:TriggerHapticEffect("damage", amplitude);
-				if (hit.weapon ~= nil) then
-					local effect = "hit_by_bullet";
-					if (hit.weapon.name == "SniperRifle") then
-						effect = "hit_by_sniper";
-					end
-					if (hit.weapon.name == "Shotgun") then
-						effect = "hit_by_shotgun";
-					end
-					self.cnt:TriggerBHapticsEffect(effect, effect, amplitude, hit.pos, hit.dir);
-				end
 			end
 		end
 		
@@ -1834,20 +1786,14 @@ function BasicPlayer:UpdateInWaterSplash()
 	--				self.SwimSound = BasicPlayer.sndWaterSwim[iSoundIdx];
 					self.SwimSound = BasicPlayer.sndWaterSwim;
 					if (self.SwimSound) then
-						self.swimHapticEventInterval = Sound:GetSoundLength(self.SwimSound);
 						Sound:SetSoundLoop(self.SwimSound, 1);
 						Sound:PlaySound(self.SwimSound);
-						self.nextSwimHapticEvent = _time;
 					end
-				end
-				if (self.nextSwimHapticEvent == nil) then
-					self.nextSwimHapticEvent = _time;
 				end
 			else
 				if ((self.SwimSound~=nil) and (Sound:IsPlaying(self.SwimSound)==1)) then
 					Sound:StopSound(self.SwimSound);
 					self.SwimSound=nil;
-					self.nextSwimHapticEvent = nil;
 				end
 			end
 			-- Spawn ripples if player enters water
@@ -1881,19 +1827,13 @@ function BasicPlayer:UpdateInWaterSplash()
 				if (not Sound:IsPlaying(self.sndUnderWaterSwim)) then
 					Sound:SetSoundLoop(self.sndUnderWaterSwim, 1);
 					Sound:PlaySound(self.sndUnderWaterSwim);
-					self.swimHapticEventInterval = Sound:GetSoundLength(self.sndUnderWaterSwim);
-					self.nextSwimHapticEvent = _time;
 				end
-			else
-				if (Sound:IsPlaying(self.sndUnderWaterSwim)) then
-					Sound:StopSound(self.sndUnderWaterSwim);
-					self.nextSwimHapticEvent = nil;
-				end
+			elseif (Sound:IsPlaying(self.sndUnderWaterSwim)) then
+				Sound:StopSound(self.sndUnderWaterSwim);
 			end
 		end
 	else	-- not in water at all
 		Sound:SetGroupScale(SOUNDSCALE_UNDERWATER, 1);
-		self.nextSwimHapticEvent = nil;
 		self.InWater = 0;
 		self.Diving=0;
 		if ((self.SwimSound~=nil) and (Sound:IsPlaying(self.SwimSound)==1)) then
@@ -2577,26 +2517,6 @@ function BasicPlayer:Client_OnTimer()
 --						
 --				end
 --			end
-		end
-		
-		if (self.nextSwimHapticEvent ~= nil and self.nextSwimHapticEvent <= _time) then
-			self.cnt:TriggerBHapticsEffect("swimming", "swimming", 0.1);
-			self.cnt:TriggerBHapticsEffect("swimming_arms", "swimming_arms", 1);
-			self.cnt:TriggerBHapticsEffect("swimming_visor", "swimming_visor", 0.8);
-			if (self.swimHapticEventInterval ~= nil) then
-				self.nextSwimHapticEvent = self.nextSwimHapticEvent + self.swimHapticEventInterval;
-			else
-				self.nextSwimHapticEvent = nil;
-			end
-		end
-		
-		if (self.cnt.health <= self.Properties.max_health / 4.0) then
-			if (self.heartbeatPlayed == nil) then
-				self.heartbeatPlayed = _time;
-				self.cnt:TriggerBHapticsEffect("heartbeat", "heartbeat", 1.0);
-			end
-		else
-			self.heartbeatPlayed = nil;
 		end
 
 	end
@@ -3447,8 +3367,6 @@ function BasicPlayer:PlayLandDamageSound(onfalldamage)
 		if (landsounds) then
 			self:PlaySound(landsounds[random(1, getn(landsounds))],1);
 		end
-		
-		self.cnt:TriggerBHapticsEffect("damage_fall", "damage_fall", 0.6);
 		
 --		if (timedelta>=2 and landhardsounds) then
 --			self:PlaySound(landhardsounds[random(1, getn(landhardsounds))],1);

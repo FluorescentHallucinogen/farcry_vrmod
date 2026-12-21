@@ -414,15 +414,6 @@ BasePickup.Client={
 				Sound:SetSoundPosition(sound,self:GetPos());
 				Sound:PlaySound(sound, 1);
 				self.sound_played=1;
-				
-				if (self.player == _localplayer) then
-					local effect = "pickup";
-					if (self.bhaptics_effect ~= nil) then
-						effect = self.bhaptics_effect;
-					end
-					self.player.cnt:TriggerBHapticsEffect(effect, effect, 0.5);
-					self.player.cnt:TriggerBHapticsEffect(effect .. "_arms", effect .. "_arms", 1);
-				end
 			end
 		end,
 		OnEndState = function (self)
@@ -688,7 +679,6 @@ function CreateCustomPickup(params)
 	ret.floating_icon=params.floating_icon;
 	ret.Pick=params.func;
 	ret.doesnt_expire=params.doesnt_expire;
-	ret.bhaptics_effect=params.bhaptics_effect;
 	
 	return ret;
 end
