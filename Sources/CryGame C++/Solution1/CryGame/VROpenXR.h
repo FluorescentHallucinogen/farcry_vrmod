@@ -133,8 +133,9 @@ public:
 	bool HasInput() const { return m_inputAttached; }   // controller actions are set up
 	const HandState& GetHand(int hand) const { return m_hands[hand < 0 ? 0 : (hand > 1 ? 1 : hand)]; }
 	// amplitude 0..1 (<= 0 stops the motor), frequency in Hz (0: whatever the controller likes),
-	// seconds: how long the vibration lasts
-	void ApplyHaptic(int hand, float amplitude, float frequency, float seconds);
+	// seconds: how long the vibration lasts. Returns true when accepted by a focused session.
+	bool ApplyHaptic(int hand, float amplitude, float frequency, float seconds);
+	void StopAllHaptics();
 
 	// --- swapchains -------------------------------------------------------------------------------
 	bool CreateSwapchain(Swapchain& swapchain, unsigned width, unsigned height);
@@ -182,6 +183,7 @@ private:
 	bool WarmUp();
 	bool AcquireImage(Swapchain& swapchain, unsigned& index);
 	void ReleaseImage(Swapchain& swapchain);
+	void PumpThreadComMessages();
 
 	XrInstance m_instance = XR_NULL_HANDLE;
 	XrSystemId m_systemId = XR_NULL_SYSTEM_ID;
@@ -229,5 +231,6 @@ private:
 	bool m_aimValid[2] = {};
 	HandState m_hands[2];
 	bool m_inputAttached = false;
+	bool m_loggedHapticError = false;
 	float m_lastHapticAmplitude[2] = {};
 };

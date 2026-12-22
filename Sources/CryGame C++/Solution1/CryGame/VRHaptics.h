@@ -33,12 +33,15 @@ public:
 
 private:
 	void InitEffects();
+	float EvaluateAmplitudeAtOffset(int hand, uint32_t stepOffset, bool& anyAlive) const;
 
 	CXGame* m_pGame = nullptr;
 	VRInput* m_vrInput = nullptr;
 
 	std::map<std::string, HapticEffect> m_effects;
 	std::vector<ActiveHapticEffect> m_activeEffects[2];
-	
-	float m_nextUpdateTime = 0.0f;
+	float m_nextStepTime[2] = {};
+	float m_sentAmplitude[2] = {};
+	float m_sentEndTime[2] = {};
+	bool m_dirty[2] = {};
 };

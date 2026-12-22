@@ -24,7 +24,7 @@ public:
 	void ProcessInputInVehicles();
 	void ProcessInputBinoculars();
 
-	void TriggerHaptics(int hand, float amplitude, float frequency, float duration);
+	bool TriggerHaptics(int hand, float amplitude, float frequency, float duration);
 
 	Matrix34 GetControllerTransform(int hand);
 	bool IsControllerActive(int hand) const;

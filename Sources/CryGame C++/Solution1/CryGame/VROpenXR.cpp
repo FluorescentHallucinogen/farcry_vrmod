@@ -1115,8 +1115,81 @@ void VROpenXR::SuggestBindings(const char* profile, const BindingDef* defs, int 
 // session events
 // ---------------------------------------------------------------------------------------------
 
+void VROpenXR::PumpThreadComMessages()
+{
+	// VROpenXR::Init puts (or keeps) FarCry.exe's main thread in a COM Single-Threaded Apartment
+	// (COINIT_APARTMENTTHREADED), while CrySystem's Win32 loop only pumps messages for the game
+	// window (m_hWnd). In-process WinRT/COM OpenXR runtimes such as Windows Mixed Reality
+	// (MixedRealityRuntime.dll -> CoreMessaging / SimpleHapticsController) post async controller
+	// and haptic work to hidden message-only windows (HWND_MESSAGE: OleMainThreadWndClass,
+	// CoreMessaging) on this thread. Service pending sent messages and message-only windows here
+	// without touching top-level desktop windows or WM_QUIT.
+	MSG msg;
+	PeekMessageA(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+
+	if (HIWORD(GetQueueStatus(QS_POSTMESSAGE | QS_ALLPOSTMESSAGE)) == 0)
+		return;
+
+	const HWND desktop = GetDesktopWindow();
+	bool blockedByDesktopMsg = false;
+	int guard = 0;
+
+	while (guard++ < 64 && PeekMessageA(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_POSTMESSAGE))
+	{
+		if (msg.hwnd == nullptr)
+		{
+			blockedByDesktopMsg = true;
+			break;
+		}
+
+		HWND root = GetAncestor(msg.hwnd, GA_ROOT);
+		if (!root)
+			root = msg.hwnd;
+
+		if (GetAncestor(root, GA_PARENT) == desktop)
+		{
+			blockedByDesktopMsg = true;
+			break;
+		}
+
+		const HWND target = msg.hwnd;
+		while (guard++ < 64 && PeekMessageA(&msg, target, 0, 0, PM_REMOVE))
+		{
+			TranslateMessage(&msg);
+			DispatchMessageA(&msg);
+		}
+	}
+
+	if (blockedByDesktopMsg)
+	{
+#ifndef HWND_MESSAGE
+#define HWND_MESSAGE ((HWND)-3)
+#endif
+		const DWORD curTid = GetCurrentThreadId();
+		HWND hwnd = nullptr;
+		int scanGuard = 0;
+		while (scanGuard++ < 4096)
+		{
+			hwnd = FindWindowExA(HWND_MESSAGE, hwnd, nullptr, nullptr);
+			if (!hwnd)
+				break;
+			if (GetWindowThreadProcessId(hwnd, nullptr) != curTid)
+				continue;
+
+			int msgGuard = 0;
+			while (msgGuard++ < 64 && PeekMessageA(&msg, hwnd, 0, 0, PM_REMOVE))
+			{
+				TranslateMessage(&msg);
+				DispatchMessageA(&msg);
+			}
+		}
+	}
+}
+
 void VROpenXR::PollEvents()
 {
+	PumpThreadComMessages();
+
 	if (m_instance == XR_NULL_HANDLE)
 		return;
 
@@ -1149,12 +1222,17 @@ void VROpenXR::PollEvents()
 			}
 			case XR_SESSION_STATE_VISIBLE:
 				if (previous == XR_SESSION_STATE_FOCUSED)
+				{
+					StopAllHaptics();
 					m_focusLost = true;
+				}
 				break;
 			case XR_SESSION_STATE_STOPPING:
+				StopAllHaptics();
 				m_sessionRunning = false;
 				m_frameOpen = false;
 				Check(xrEndSession(m_session), "xrEndSession");
+				PumpThreadComMessages();
 				break;
 			case XR_SESSION_STATE_EXITING:
 			case XR_SESSION_STATE_LOSS_PENDING:
@@ -1230,7 +1308,10 @@ bool VROpenXR::WarmUp()
 	{
 		PollEvents();
 		if (!m_sessionRunning)
+		{
 			Sleep(10);
+			PumpThreadComMessages();
+		}
 	}
 	if (!m_sessionRunning)
 	{
@@ -1515,10 +1596,10 @@ void VROpenXR::GetRecommendedEyeSize(unsigned& width, unsigned& height) const
 	}
 }
 
-void VROpenXR::ApplyHaptic(int hand, float amplitude, float frequency, float seconds)
+bool VROpenXR::ApplyHaptic(int hand, float amplitude, float frequency, float seconds)
 {
 	if (!m_inputAttached || !m_sessionRunning || m_actions[Action_Haptic] == XR_NULL_HANDLE)
-		return;
+		return false;
 	hand = hand < 0 ? 0 : (hand > 1 ? 1 : hand);
 
 	XrHapticActionInfo hapticInfo;
@@ -1528,22 +1609,59 @@ void VROpenXR::ApplyHaptic(int hand, float amplitude, float frequency, float sec
 
 	if (amplitude <= 0.0f)
 	{
-		// the haptics code asks for silence every frame while idle; the runtime only needs to hear it once
+		// the haptics code asks for silence when an effect ends; the runtime only needs to hear it once
 		if (m_lastHapticAmplitude[hand] > 0.0f)
+		{
 			xrStopHapticFeedback(m_session, &hapticInfo);
+			PumpThreadComMessages();
+		}
 		m_lastHapticAmplitude[hand] = 0.0f;
-		return;
+		return true;
 	}
-	m_lastHapticAmplitude[hand] = amplitude;
+
+	// OpenXR only generates haptics while the session is FOCUSED.
+	if (m_sessionState != XR_SESSION_STATE_FOCUSED)
+		return false;
 
 	XrHapticVibration vibration;
 	Zero(vibration, XR_TYPE_HAPTIC_VIBRATION);
-	// a little longer than asked: the haptics code re-issues a step every 1/30 s, and a buzz that expires
-	// a millisecond before the next one arrives is felt as a gap
+	// a little longer than asked: when ramping at 30 Hz, a buzz that expires a millisecond before
+	// the next step arrives would be felt as a gap
 	vibration.duration = seconds > 0.0f ? (XrDuration)((seconds + 0.010f) * 1000000000.0) : XR_MIN_HAPTIC_DURATION;
 	vibration.frequency = frequency > 0.0f ? frequency : XR_FREQUENCY_UNSPECIFIED;
 	vibration.amplitude = amplitude > 1.0f ? 1.0f : amplitude;
-	xrApplyHapticFeedback(m_session, &hapticInfo, (const XrHapticBaseHeader*)&vibration);
+
+	const XrResult res = xrApplyHapticFeedback(m_session, &hapticInfo, (const XrHapticBaseHeader*)&vibration);
+	PumpThreadComMessages();
+	if (XR_FAILED(res) || res == XR_SESSION_NOT_FOCUSED)
+	{
+		if (XR_FAILED(res) && !m_loggedHapticError)
+		{
+			m_loggedHapticError = true;
+			CryLogAlways("OpenXR: xrApplyHapticFeedback failed: %s (%d)", ResultName(res), (int)res);
+		}
+		return false;
+	}
+
+	m_lastHapticAmplitude[hand] = vibration.amplitude;
+	return true;
+}
+
+void VROpenXR::StopAllHaptics()
+{
+	if (m_inputAttached && m_session != XR_NULL_HANDLE && m_sessionRunning && m_actions[Action_Haptic] != XR_NULL_HANDLE)
+	{
+		for (int hand = 0; hand < 2; ++hand)
+		{
+			XrHapticActionInfo hapticInfo;
+			Zero(hapticInfo, XR_TYPE_HAPTIC_ACTION_INFO);
+			hapticInfo.action = m_actions[Action_Haptic];
+			hapticInfo.subactionPath = m_handPath[hand];
+			xrStopHapticFeedback(m_session, &hapticInfo);
+			m_lastHapticAmplitude[hand] = 0.0f;
+		}
+	}
+	PumpThreadComMessages();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1669,6 +1787,8 @@ bool VROpenXR::FillSwapchain(Swapchain& swapchain, unsigned colorBGRA)
 
 void VROpenXR::Shutdown()
 {
+	StopAllHaptics();
+
 	for (int hand = 0; hand < 2; ++hand)
 	{
 		if (m_gripSpace[hand] != XR_NULL_HANDLE)
@@ -1686,6 +1806,7 @@ void VROpenXR::Shutdown()
 	for (int i = 0; i < Action_Count; ++i)
 		m_actions[i] = XR_NULL_HANDLE;
 	m_inputAttached = false;
+	m_loggedHapticError = false;
 	m_lastHapticAmplitude[0] = m_lastHapticAmplitude[1] = 0.0f;
 
 	if (m_viewSpace != XR_NULL_HANDLE)
@@ -1700,13 +1821,17 @@ void VROpenXR::Shutdown()
 	}
 	if (m_session != XR_NULL_HANDLE)
 	{
+		if (m_sessionRunning)
+			xrEndSession(m_session);
 		xrDestroySession(m_session);
 		m_session = XR_NULL_HANDLE;
+		PumpThreadComMessages();
 	}
 	if (m_instance != XR_NULL_HANDLE)
 	{
 		xrDestroyInstance(m_instance);
 		m_instance = XR_NULL_HANDLE;
+		PumpThreadComMessages();
 	}
 	m_systemId = XR_NULL_SYSTEM_ID;
 	m_sessionState = XR_SESSION_STATE_UNKNOWN;

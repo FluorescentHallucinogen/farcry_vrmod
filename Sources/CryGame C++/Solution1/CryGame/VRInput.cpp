@@ -335,10 +335,9 @@ void VRInput::ProcessInputBinoculars()
 	HandleAnalogAction(A_Move, 1, &CXClient::TriggerMoveFB);
 }
 
-void VRInput::TriggerHaptics(int hand, float amplitude, float frequency, float duration)
+bool VRInput::TriggerHaptics(int hand, float amplitude, float frequency, float duration)
 {
-	if (m_xr)
-		m_xr->ApplyHaptic(hand, amplitude, frequency, duration);
+	return m_xr ? m_xr->ApplyHaptic(hand, amplitude, frequency, duration) : false;
 }
 
 Matrix34 VRInput::GetControllerTransform(int hand)
